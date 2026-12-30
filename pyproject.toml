@@ -1,0 +1,29 @@
+[project]
+name = "wytranslate"
+version = "0.1.0"
+description = "Self-hosted CLI to translate web articles to Markdown and local MP4 videos to SRT subtitles."
+readme = "README.md"
+authors = [
+    { name = "Duc Nguyen", email = "ductrungnguyen20034@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "mlx-whisper>=0.4.3",
+    "rich>=15.0.0",
+    "srt>=3.5.3",
+    "trafilatura>=2.4.0",
+    "typer>=0.31.1",
+]
+
+[project.scripts]
+wytranslate = "wytranslate.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
