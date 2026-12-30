@@ -1,38 +1,61 @@
-"""Smoke tests for wytranslate CLI and I/O utilities."""
+"""Comprehensive unit and end-to-end tests for wytranslate."""
 
+from __future__ import annotations
+
+import json
+import sys
+import types
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 
+import httpx
+import pytest
 import srt
 from typer.testing import CliRunner
 
-from wytranslate.cli import app
+from wytranslate import article as article_mod
+from wytranslate import cli as cli_mod
+from wytranslate import video as video_mod
+from wytranslate.article import (
+    Article,
+    chunk_markdown,
+    extract_code_blocks,
+    fetch_article,
+    format_article_markdown,
+    restore_code_blocks,
+    translate_article,
+)
 from wytranslate.io_utils import slugify, write_markdown, write_srt
+from wytranslate.translate import OllamaTranslator
+from wytranslate.video import extract_audio, transcribe_audio, translate_subtitles, wrap_subtitle_text
 
 runner = CliRunner()
 
 
-def test_cli_help() -> None:
-    result = runner.invoke(app, ["--help"])
-    assert result.exit_code == 0
-    assert "--url" in result.stdout
-    assert "--video" in result.stdout
-    assert "--target-lang" in result.stdout
+class FakeTranslator:
+    """Deterministic in-memory Translator for testing pipelines."""
+
+    def __init__(self, healthy: bool = True) -> None:
+        self.healthy = healthy
+        self.markdown_calls: list[tuple[str, str]] = []
+        self.subtitle_batches: list[list[str]] = []
+
+    def check_health(self) -> bool:
+        return self.healthy
+
+    def translate_markdown(self, text: str, target_lang: str) -> str:
+        self.markdown_calls.append((text, target_lang))
+        return f"[{target_lang}] {text}"
+
+    def translate_subtitles(self, cues: list[str], target_lang: str) -> list[str]:
+        self.subtitle_batches.append(list(cues))
+        return [f"[{target_lang}] {cue}" for cue in cues]
 
 
-def test_cli_requires_url_or_video() -> None:
-    result = runner.invoke(app, ["--target-lang", "vi"])
-    assert result.exit_code == 1
-    assert "Provide at least one of --url or --video" in result.stdout
-
-
-def test_cli_plan_with_url(tmp_path: Path) -> None:
-    result = runner.invoke(
-        app,
-        ["--url", "https://example.com/post", "--target-lang", "vi", "--out", str(tmp_path)],
-    )
-    assert result.exit_code == 0
-    assert "wytranslate plan" in result.stdout
+# ---------------------------------------------------------------------------
+# io_utils tests
+# ---------------------------------------------------------------------------
 
 
 def test_slugify() -> None:
@@ -56,3 +79,349 @@ def test_write_markdown_and_srt(tmp_path: Path) -> None:
     parsed = list(srt.parse(srt_file.read_text(encoding="utf-8")))
     assert len(parsed) == 1
     assert parsed[0].content == "Hello world"
+
+
+# ---------------------------------------------------------------------------
+# translate.py (OllamaTranslator) tests
+# ---------------------------------------------------------------------------
+
+
+def test_ollama_check_health() -> None:
+    ok_transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"models": []}))
+    ok_translator = OllamaTranslator(client=httpx.Client(transport=ok_transport))
+    assert ok_translator.check_health() is True
+
+    fail_transport = httpx.MockTransport(lambda req: httpx.Response(503))
+    fail_translator = OllamaTranslator(client=httpx.Client(transport=fail_transport))
+    assert fail_translator.check_health() is False
+
+
+def test_ollama_translate_markdown_and_retry() -> None:
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(500, text="temporary error")
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "qwen2.5:7b"
+        assert body["stream"] is False
+        user_msg = body["messages"][1]["content"]
+        return httpx.Response(200, json={"message": {"content": f"VI: {user_msg}"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OllamaTranslator(max_retries=2, retry_delay=0.0, client=client)
+
+    result = translator.translate_markdown("Hello **world**", "vi")
+    assert result == "VI: Hello **world**"
+    assert attempts["count"] == 2
+
+
+def test_ollama_translate_subtitles_valid_and_fenced_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body.get("format") == "json"
+        cues = json.loads(body["messages"][1]["content"])
+        translated = {k: f"vi:{v}" for k, v in cues.items()}
+        # Wrap in markdown fences to verify stripping works.
+        content = f"```json\n{json.dumps(translated)}\n```"
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OllamaTranslator(retry_delay=0.0, client=client)
+    out = translator.translate_subtitles(["First line", "Second line"], "vi")
+    assert out == ["vi:First line", "vi:Second line"]
+
+
+def test_ollama_translate_subtitles_falls_back_on_malformed_json() -> None:
+    calls: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        is_json = body.get("format") == "json"
+        calls.append(is_json)
+        if is_json:
+            # Return missing key to force line-by-line fallback.
+            return httpx.Response(200, json={"message": {"content": '{"0": "only one"}'}})
+        text = body["messages"][1]["content"]
+        return httpx.Response(200, json={"message": {"content": f"fallback:{text}"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OllamaTranslator(retry_delay=0.0, client=client)
+    out = translator.translate_subtitles(["Line A", "Line B"], "vi")
+
+    assert out == ["fallback:Line A", "fallback:Line B"]
+    assert calls == [True, False, False]
+
+
+# ---------------------------------------------------------------------------
+# article.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_and_restore_code_blocks() -> None:
+    md = (
+        "# Heading\n\n"
+        "Intro text.\n\n"
+        "```python\n"
+        "def add(a, b):\n"
+        "    return a + b\n"
+        "```\n\n"
+        "Middle paragraph.\n\n"
+        "~~~bash\n"
+        "echo hello\n"
+        "~~~"
+    )
+    protected, placeholders = extract_code_blocks(md)
+    assert "__CODE_BLOCK_0__" in protected
+    assert "__CODE_BLOCK_1__" in protected
+    assert "def add(a, b):" not in protected
+    assert len(placeholders) == 2
+    assert restore_code_blocks(protected, placeholders) == md
+
+
+def test_chunk_markdown_respects_max_chars() -> None:
+    md = "\n\n".join([f"Paragraph {i} " + ("x" * 40) for i in range(6)])
+    chunks = chunk_markdown(md, max_chars=120)
+    assert len(chunks) >= 3
+    assert all(len(chunk) <= 120 for chunk in chunks)
+    assert "\n\n".join(chunks) == md
+
+
+def test_chunk_markdown_splits_at_headings_in_target_range() -> None:
+    section_1 = "# Intro\n\n" + ("a" * 1600)
+    section_2 = "## Deep Dive\n\n" + ("b" * 700)
+    md = f"{section_1}\n\n{section_2}"
+    # Combined length (~2325) is under max_chars=2500, but section_1 >= min_chars=1500
+    # so chunk_markdown should cleanly break at "## Deep Dive".
+    chunks = chunk_markdown(md, max_chars=2500, min_chars=1500)
+    assert len(chunks) == 2
+    assert chunks[0] == section_1
+    assert chunks[1] == section_2
+
+
+def test_fetch_article_extracts_markdown_and_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_extract(html: str, **kwargs: object) -> str:
+        captured_kwargs.update(kwargs)
+        return "## Heading\n\nBody with [link](https://example.com)."
+
+    fake_meta = types.SimpleNamespace(title="My Title", author="Jane Doe", date="2026-12-15")
+    monkeypatch.setattr(article_mod.trafilatura, "fetch_url", lambda url: "<html>...</html>")
+    monkeypatch.setattr(article_mod.trafilatura, "extract", fake_extract)
+    monkeypatch.setattr(article_mod.trafilatura, "extract_metadata", lambda html, default_url: fake_meta)
+
+    art = fetch_article("https://example.com/my-title")
+    assert captured_kwargs["output_format"] == "markdown"
+    assert captured_kwargs["include_links"] is True
+    assert captured_kwargs["include_formatting"] is True
+    assert art.title == "My Title"
+    assert art.author == "Jane Doe"
+    assert art.date == "2026-12-15"
+    assert "[link](https://example.com)" in art.markdown
+
+
+def test_translate_article_preserves_code_blocks() -> None:
+    code = "```python\nprint('do not translate')\n```"
+    source = Article(
+        url="https://example.com/post",
+        title="Sample Post",
+        markdown=f"First paragraph.\n\n{code}\n\nSecond paragraph.",
+    )
+    translator = FakeTranslator()
+    translated = translate_article(source, translator, target_lang="vi", max_chars=30)
+
+    assert translated.title == "[vi] Sample Post"
+    assert code in translated.markdown
+    assert "[vi] First paragraph." in translated.markdown
+    assert "[vi] Second paragraph." in translated.markdown
+
+    formatted = format_article_markdown(translated)
+    assert formatted.startswith("# [vi] Sample Post\n\n")
+
+
+def test_fetch_article_raises_on_empty_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(article_mod.trafilatura, "fetch_url", lambda url: "<html></html>")
+    monkeypatch.setattr(article_mod.trafilatura, "extract", lambda *a, **kw: None)
+
+    with pytest.raises(ValueError, match="Could not extract readable article content"):
+        fetch_article("https://example.com/empty")
+
+
+# ---------------------------------------------------------------------------
+# video.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_audio_invokes_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(b"fake-mp4")
+    wav = tmp_path / "clip.wav"
+
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        captured["cmd"] = cmd
+        wav.write_bytes(b"RIFF")
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stderr = ""
+        return proc
+
+    monkeypatch.setattr(video_mod, "check_ffmpeg", lambda: True)
+    monkeypatch.setattr(video_mod.subprocess, "run", fake_run)
+
+    result = extract_audio(mp4, wav)
+    assert result == wav
+    assert captured["cmd"][:3] == ["ffmpeg", "-y", "-i"]
+    assert "-ar" in captured["cmd"] and "16000" in captured["cmd"]
+
+
+def test_extract_audio_errors_when_ffmpeg_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(b"fake")
+    monkeypatch.setattr(video_mod, "check_ffmpeg", lambda: False)
+
+    with pytest.raises(RuntimeError, match="ffmpeg is not installed"):
+        extract_audio(mp4, tmp_path / "out.wav")
+
+
+def test_transcribe_audio_builds_timed_cues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"RIFF")
+
+    fake_mlx = types.SimpleNamespace(
+        transcribe=lambda path, path_or_hf_repo: {
+            "segments": [
+                {"start": 0.0, "end": 1.5, "text": "  Hello everyone. "},
+                {"start": 1.5, "end": 2.0, "text": "   "},
+                {"start": 2.0, "end": 4.25, "text": "Welcome back."},
+            ]
+        }
+    )
+    monkeypatch.setitem(sys.modules, "mlx_whisper", fake_mlx)
+
+    cues = transcribe_audio(wav)
+    assert len(cues) == 2
+    assert cues[0].index == 1
+    assert cues[0].start == timedelta(seconds=0.0)
+    assert cues[0].end == timedelta(seconds=1.5)
+    assert cues[0].content == "Hello everyone."
+    assert cues[1].index == 2
+    assert cues[1].start == timedelta(seconds=2.0)
+    assert cues[1].end == timedelta(seconds=4.25)
+
+
+def test_wrap_subtitle_text_and_translate_subtitles_preserves_timestamps() -> None:
+    wrapped = wrap_subtitle_text(
+        "This is a fairly long translated subtitle sentence that should wrap cleanly onto two lines.",
+        max_line_chars=42,
+        max_lines=2,
+    )
+    assert len(wrapped.splitlines()) == 2
+    assert "cleanly" in wrapped
+
+    cues = [
+        srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=2), content="One"),
+        srt.Subtitle(index=2, start=timedelta(seconds=2), end=timedelta(seconds=5), content="Two"),
+        srt.Subtitle(index=3, start=timedelta(seconds=5), end=timedelta(seconds=8), content="Three"),
+    ]
+    translator = FakeTranslator()
+    translated = translate_subtitles(cues, translator, target_lang="vi", batch_size=2)
+
+    assert len(translator.subtitle_batches) == 2
+    assert [c.index for c in translated] == [1, 2, 3]
+    assert [(c.start, c.end) for c in translated] == [(c.start, c.end) for c in cues]
+    assert [c.content for c in translated] == ["[vi] One", "[vi] Two", "[vi] Three"]
+
+
+# ---------------------------------------------------------------------------
+# cli.py end-to-end tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_help() -> None:
+    result = runner.invoke(cli_mod.app, ["--help"])
+    assert result.exit_code == 0
+    assert "--url" in result.stdout
+    assert "--video" in result.stdout
+    assert "--target-lang" in result.stdout
+    assert "--dry-run" in result.stdout
+
+
+def test_cli_requires_url_or_video() -> None:
+    result = runner.invoke(cli_mod.app, ["--target-lang", "vi"])
+    assert result.exit_code == 1
+    assert "Provide at least one of --url or --video" in result.stdout
+
+
+def test_cli_dry_run_creates_output_dir(tmp_path: Path) -> None:
+    out_dir = tmp_path / "nested_out"
+    result = runner.invoke(
+        cli_mod.app,
+        ["--url", "https://example.com/post", "--target-lang", "vi", "--out", str(out_dir), "--dry-run"],
+    )
+    assert result.exit_code == 0
+    assert out_dir.exists()
+    assert "wytranslate plan" in result.stdout
+    assert "Dry run enabled" in result.stdout
+
+
+def test_cli_full_pipeline_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    video_file = tmp_path / "demo.mp4"
+    video_file.write_bytes(b"fake-mp4")
+    out_dir = tmp_path / "output"
+
+    fake_translator = FakeTranslator(healthy=True)
+    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: fake_translator)
+    monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: True)
+    monkeypatch.setattr(
+        cli_mod,
+        "fetch_article",
+        lambda url: Article(url=url, title="Test Article", markdown="Hello world.\n\n```py\nx = 1\n```"),
+    )
+    monkeypatch.setattr(cli_mod, "extract_audio", lambda src, dst: dst)
+    monkeypatch.setattr(
+        cli_mod,
+        "transcribe_audio",
+        lambda wav, whisper_model: [
+            srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=2), content="Hi there"),
+        ],
+    )
+
+    result = runner.invoke(
+        cli_mod.app,
+        [
+            "--url",
+            "https://example.com/test",
+            "--video",
+            str(video_file),
+            "--target-lang",
+            "vi",
+            "--out",
+            str(out_dir),
+            "--keep-source",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+
+    src_md = out_dir / "test-article.source.md"
+    vi_md = out_dir / "test-article.vi.md"
+    src_srt = out_dir / "demo.source.srt"
+    vi_srt = out_dir / "demo.vi.srt"
+
+    assert src_md.exists()
+    assert vi_md.exists()
+    assert src_srt.exists()
+    assert vi_srt.exists()
+
+    vi_md_text = vi_md.read_text(encoding="utf-8")
+    assert "# [vi] Test Article" in vi_md_text
+    assert "```py\nx = 1\n```" in vi_md_text
+
+    parsed_vi_srt = list(srt.parse(vi_srt.read_text(encoding="utf-8")))
+    assert len(parsed_vi_srt) == 1
+    assert parsed_vi_srt[0].content == "[vi] Hi there"
+    assert parsed_vi_srt[0].start == timedelta(seconds=0)
+    assert parsed_vi_srt[0].end == timedelta(seconds=2)

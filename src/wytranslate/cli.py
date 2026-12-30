@@ -1,13 +1,21 @@
 """CLI entry point for wytranslate."""
 
+from __future__ import annotations
+
+import tempfile
 from pathlib import Path
 from typing import Annotated, Optional
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 
 from wytranslate import __version__
+from wytranslate.article import fetch_article, format_article_markdown, translate_article
+from wytranslate.io_utils import slugify, write_markdown, write_srt
+from wytranslate.translate import OllamaTranslator
+from wytranslate.video import check_ffmpeg, extract_audio, transcribe_audio, translate_subtitles
 
 app = typer.Typer(
     name="wytranslate",
@@ -49,9 +57,17 @@ def run(
         str,
         typer.Option("--ollama-url", help="Base URL for the local Ollama server."),
     ] = "http://localhost:11434",
+    whisper_model: Annotated[
+        str,
+        typer.Option("--whisper-model", help="Hugging Face repo or local path for mlx-whisper."),
+    ] = "mlx-community/whisper-small-mlx",
     keep_source: Annotated[
         bool,
         typer.Option("--keep-source", help="Also save untranslated source .md and .srt files."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate inputs, create output directory, and print plan without running."),
     ] = False,
     version: Annotated[
         Optional[bool],
@@ -68,6 +84,7 @@ def run(
         raise typer.Exit(code=1)
 
     out.mkdir(parents=True, exist_ok=True)
+    lang_slug = slugify(target_lang, fallback="out")
 
     summary_lines = [
         f"[bold]Target language:[/bold] {target_lang}",
@@ -79,6 +96,79 @@ def run(
         summary_lines.append(f"[bold]Article URL:[/bold] {url}")
     if video:
         summary_lines.append(f"[bold]Video file:[/bold] {video}")
+        summary_lines.append(f"[bold]Whisper model:[/bold] {whisper_model}")
 
     console.print(Panel("\n".join(summary_lines), title="wytranslate plan", border_style="cyan"))
-    console.print("[yellow]Pipeline modules are scaffolded and ready for implementation.[/yellow]")
+
+    if dry_run:
+        console.print("[yellow]Dry run enabled — skipping execution.[/yellow]")
+        return
+
+    # Preflight checks before doing heavy work.
+    if video is not None and not check_ffmpeg():
+        console.print(
+            "[red]Error:[/red] ffmpeg is not installed or not on PATH. "
+            "Install it with [bold]brew install ffmpeg[/bold]."
+        )
+        raise typer.Exit(code=1)
+
+    translator = OllamaTranslator(model=model, base_url=ollama_url)
+    if not translator.check_health():
+        console.print(
+            f"[red]Error:[/red] Could not reach Ollama at {ollama_url}. "
+            "Start Ollama and ensure your model is pulled (e.g. [bold]ollama pull qwen2.5:7b[/bold])."
+        )
+        raise typer.Exit(code=1)
+
+    written_files: list[tuple[str, Path]] = []
+
+    try:
+        if url:
+            with console.status("[bold cyan]Fetching and extracting article...[/bold cyan]"):
+                article = fetch_article(url)
+            article_slug = slugify(article.title, fallback="article")
+
+            if keep_source:
+                src_md = write_markdown(
+                    out / f"{article_slug}.source.md",
+                    format_article_markdown(article),
+                )
+                written_files.append(("Source Markdown", src_md))
+
+            with console.status(f"[bold cyan]Translating article to {target_lang}...[/bold cyan]"):
+                translated_article = translate_article(article, translator, target_lang)
+
+            out_md = write_markdown(
+                out / f"{article_slug}.{lang_slug}.md",
+                format_article_markdown(translated_article),
+            )
+            written_files.append(("Translated Markdown", out_md))
+
+        if video is not None:
+            with tempfile.TemporaryDirectory(prefix="wytranslate_") as tmpdir:
+                wav_path = Path(tmpdir) / f"{video.stem}.wav"
+                with console.status("[bold cyan]Extracting audio with ffmpeg...[/bold cyan]"):
+                    extract_audio(video, wav_path)
+
+                with console.status("[bold cyan]Transcribing audio with mlx-whisper...[/bold cyan]"):
+                    source_subtitles = transcribe_audio(wav_path, whisper_model=whisper_model)
+
+            if keep_source:
+                src_srt = write_srt(out / f"{video.stem}.source.srt", source_subtitles)
+                written_files.append(("Source Subtitles", src_srt))
+
+            with console.status(f"[bold cyan]Translating {len(source_subtitles)} subtitle cues to {target_lang}...[/bold cyan]"):
+                translated_subtitles = translate_subtitles(source_subtitles, translator, target_lang)
+
+            out_srt = write_srt(out / f"{video.stem}.{lang_slug}.srt", translated_subtitles)
+            written_files.append(("Translated Subtitles", out_srt))
+    except Exception as exc:
+        console.print(f"[red]Pipeline failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="Generated Outputs", show_lines=False)
+    table.add_column("Type", style="bold green")
+    table.add_column("Path", style="white")
+    for label, path in written_files:
+        table.add_row(label, str(path))
+    console.print(table)
