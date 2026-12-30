@@ -11,7 +11,10 @@ import trafilatura
 from wytranslate.translate import Translator
 
 # Matches fenced code blocks delimited by ``` or ~~~ (with optional language info).
-_FENCED_CODE_RE = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$|^~~~[^\n]*\n.*?^~~~[ \t]*$)", re.MULTILINE | re.DOTALL)
+_FENCED_CODE_RE = re.compile(
+    r"(^```[^\n]*\n.*?^```[ \t]*$|^~~~[^\n]*\n.*?^~~~[ \t]*$)",
+    re.MULTILINE | re.DOTALL,
+)
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
 _HEADING_SPLIT_RE = re.compile(r"\n(?=#{1,6}\s+)")
 
@@ -145,7 +148,9 @@ def translate_article(
     min_chars: int = 1500,
 ) -> Article:
     """Translate an Article's title and Markdown body while keeping code blocks intact."""
-    translated_title = translator.translate_markdown(article.title, target_lang).strip() if article.title else ""
+    translated_title = (
+        translator.translate_markdown(article.title, target_lang).strip() if article.title else ""
+    )
 
     protected_md, placeholders = extract_code_blocks(article.markdown)
     chunks = chunk_markdown(protected_md, max_chars=max_chars, min_chars=min_chars)

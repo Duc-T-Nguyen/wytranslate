@@ -11,7 +11,8 @@ import httpx
 
 MARKDOWN_SYSTEM_PROMPT = (
     "You are a precise technical translator. "
-    "Translate ALL natural-language text completely into {target_lang}, leaving no untranslated source words. "
+    "Translate ALL natural-language text completely into {target_lang}, "
+    "leaving no untranslated source words. "
     "Preserve all Markdown syntax, URLs, and placeholders (such as __CODE_BLOCK_0__) verbatim; "
     "output only the translation with no commentary or wrapping fences."
 )
@@ -36,6 +37,7 @@ def resolve_language_name(target_lang: str) -> str:
     """Expand common ISO language codes to full names so local LLMs follow instructions reliably."""
     cleaned = target_lang.strip()
     return _LANG_NAMES.get(cleaned.lower(), cleaned)
+
 
 SUBTITLE_BATCH_SYSTEM_PROMPT = (
     "You are a professional subtitle translator. "

@@ -6,12 +6,19 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
+# Virtual environments & tool caches
 .venv
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
-# Generated outputs, media, and local environment files
+# Generated outputs, media, uploads, and local environment files
 output/
+uploads/
+tmp/
 *.mp4
 *.srt
+*.wav
+*.mp3
 .env*
 .DS_Store

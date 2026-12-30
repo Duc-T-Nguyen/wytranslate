@@ -547,9 +547,7 @@ def test_cli_video_only_runs_without_url(tmp_path: Path, monkeypatch: pytest.Mon
     assert (out_dir / "short.source.srt").exists()
 
 
-def test_cli_preflight_blocks_when_ffmpeg_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_preflight_blocks_when_ffmpeg_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     video_file = tmp_path / "clip.mp4"
     video_file.write_bytes(b"fake-mp4")
     started = {"called": False}

@@ -23,9 +23,7 @@ def extract_audio(video_path: Path, output_wav: Path) -> Path:
     if not video_path.exists():
         raise FileNotFoundError(f"Video file not found: {video_path}")
     if not check_ffmpeg():
-        raise RuntimeError(
-            "ffmpeg is not installed or not on PATH. Install it with: brew install ffmpeg"
-        )
+        raise RuntimeError("ffmpeg is not installed or not on PATH. Install it with: brew install ffmpeg")
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd = [

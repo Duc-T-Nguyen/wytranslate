@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -35,11 +35,11 @@ def _version_callback(value: bool) -> None:
 @app.command()
 def run(
     url: Annotated[
-        Optional[str],
+        str | None,
         typer.Option("--url", "-u", help="Article URL to fetch and translate to Markdown."),
     ] = None,
     video: Annotated[
-        Optional[Path],
+        Path | None,
         typer.Option("--video", "-v", help="Path to a local MP4 file to transcribe and translate to SRT."),
     ] = None,
     target_lang: Annotated[
@@ -68,10 +68,13 @@ def run(
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Validate inputs, create output directory, and print plan without running."),
+        typer.Option(
+            "--dry-run",
+            help="Validate inputs, create output directory, and print plan without running.",
+        ),
     ] = False,
     version: Annotated[
-        Optional[bool],
+        bool | None,
         typer.Option("--version", callback=_version_callback, is_eager=True, help="Show version and exit."),
     ] = None,
 ) -> None:
@@ -146,7 +149,7 @@ def run(
                     description=f"[green]✓ Translating article ({target_lang})[/green]",
                 )
 
-                # Prefer an ASCII slug from the source title; if non-ASCII (e.g. Chinese), use translated title.
+                # Prefer an ASCII slug from the source title; if non-ASCII, use the translated title.
                 article_slug = slugify(article.title, fallback="") or slugify(
                     translated_article.title, fallback="article"
                 )
@@ -169,7 +172,11 @@ def run(
                     wav_path = Path(tmpdir) / f"{video.stem}.wav"
                     extract_task = progress.add_task("[bold cyan]Extracting audio...[/bold cyan]", total=1)
                     extract_audio(video, wav_path)
-                    progress.update(extract_task, completed=1, description="[green]✓ Extracting audio[/green]")
+                    progress.update(
+                        extract_task,
+                        completed=1,
+                        description="[green]✓ Extracting audio[/green]",
+                    )
 
                     transcribe_task = progress.add_task("[bold cyan]Transcribing...[/bold cyan]", total=1)
                     source_subtitles = transcribe_audio(wav_path, whisper_model=whisper_model)
@@ -184,7 +191,8 @@ def run(
                     written_files.append(("Source Subtitles", src_srt))
 
                 translate_srt_task = progress.add_task(
-                    f"[bold cyan]Translating subtitles ({len(source_subtitles)} cues) to {target_lang}...[/bold cyan]",
+                    f"[bold cyan]Translating subtitles ({len(source_subtitles)} cues) "
+                    f"to {target_lang}...[/bold cyan]",
                     total=1,
                 )
                 translated_subtitles = translate_subtitles(source_subtitles, translator, target_lang)
