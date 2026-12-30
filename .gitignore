@@ -8,3 +8,10 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Generated outputs, media, and local environment files
+output/
+*.mp4
+*.srt
+.env*
+.DS_Store

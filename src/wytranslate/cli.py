@@ -9,6 +9,7 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from wytranslate import __version__
@@ -123,45 +124,78 @@ def run(
     written_files: list[tuple[str, Path]] = []
 
     try:
-        if url:
-            with console.status("[bold cyan]Fetching and extracting article...[/bold cyan]"):
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("{task.description}"),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            if url:
+                fetch_task = progress.add_task("[bold cyan]Fetching article...[/bold cyan]", total=1)
                 article = fetch_article(url)
-            article_slug = slugify(article.title, fallback="article")
+                progress.update(fetch_task, completed=1, description="[green]✓ Fetching article[/green]")
 
-            if keep_source:
-                src_md = write_markdown(
-                    out / f"{article_slug}.source.md",
-                    format_article_markdown(article),
+                translate_art_task = progress.add_task(
+                    f"[bold cyan]Translating article to {target_lang}...[/bold cyan]", total=1
                 )
-                written_files.append(("Source Markdown", src_md))
-
-            with console.status(f"[bold cyan]Translating article to {target_lang}...[/bold cyan]"):
                 translated_article = translate_article(article, translator, target_lang)
+                progress.update(
+                    translate_art_task,
+                    completed=1,
+                    description=f"[green]✓ Translating article ({target_lang})[/green]",
+                )
 
-            out_md = write_markdown(
-                out / f"{article_slug}.{lang_slug}.md",
-                format_article_markdown(translated_article),
-            )
-            written_files.append(("Translated Markdown", out_md))
+                # Prefer an ASCII slug from the source title; if non-ASCII (e.g. Chinese), use translated title.
+                article_slug = slugify(article.title, fallback="") or slugify(
+                    translated_article.title, fallback="article"
+                )
 
-        if video is not None:
-            with tempfile.TemporaryDirectory(prefix="wytranslate_") as tmpdir:
-                wav_path = Path(tmpdir) / f"{video.stem}.wav"
-                with console.status("[bold cyan]Extracting audio with ffmpeg...[/bold cyan]"):
+                if keep_source:
+                    src_md = write_markdown(
+                        out / f"{article_slug}.source.md",
+                        format_article_markdown(article),
+                    )
+                    written_files.append(("Source Markdown", src_md))
+
+                out_md = write_markdown(
+                    out / f"{article_slug}.{lang_slug}.md",
+                    format_article_markdown(translated_article),
+                )
+                written_files.append(("Translated Markdown", out_md))
+
+            if video is not None:
+                with tempfile.TemporaryDirectory(prefix="wytranslate_") as tmpdir:
+                    wav_path = Path(tmpdir) / f"{video.stem}.wav"
+                    extract_task = progress.add_task("[bold cyan]Extracting audio...[/bold cyan]", total=1)
                     extract_audio(video, wav_path)
+                    progress.update(extract_task, completed=1, description="[green]✓ Extracting audio[/green]")
 
-                with console.status("[bold cyan]Transcribing audio with mlx-whisper...[/bold cyan]"):
+                    transcribe_task = progress.add_task("[bold cyan]Transcribing...[/bold cyan]", total=1)
                     source_subtitles = transcribe_audio(wav_path, whisper_model=whisper_model)
+                    progress.update(
+                        transcribe_task,
+                        completed=1,
+                        description=f"[green]✓ Transcribing ({len(source_subtitles)} cues)[/green]",
+                    )
 
-            if keep_source:
-                src_srt = write_srt(out / f"{video.stem}.source.srt", source_subtitles)
-                written_files.append(("Source Subtitles", src_srt))
+                if keep_source:
+                    src_srt = write_srt(out / f"{video.stem}.source.srt", source_subtitles)
+                    written_files.append(("Source Subtitles", src_srt))
 
-            with console.status(f"[bold cyan]Translating {len(source_subtitles)} subtitle cues to {target_lang}...[/bold cyan]"):
+                translate_srt_task = progress.add_task(
+                    f"[bold cyan]Translating subtitles ({len(source_subtitles)} cues) to {target_lang}...[/bold cyan]",
+                    total=1,
+                )
                 translated_subtitles = translate_subtitles(source_subtitles, translator, target_lang)
+                progress.update(
+                    translate_srt_task,
+                    completed=1,
+                    description=f"[green]✓ Translating subtitles ({target_lang})[/green]",
+                )
 
-            out_srt = write_srt(out / f"{video.stem}.{lang_slug}.srt", translated_subtitles)
-            written_files.append(("Translated Subtitles", out_srt))
+                out_srt = write_srt(out / f"{video.stem}.{lang_slug}.srt", translated_subtitles)
+                written_files.append(("Translated Subtitles", out_srt))
     except Exception as exc:
         console.print(f"[red]Pipeline failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc

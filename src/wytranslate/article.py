@@ -163,11 +163,20 @@ def translate_article(
 
 
 def format_article_markdown(article: Article) -> str:
-    """Format an Article as a complete Markdown document with an H1 title if absent."""
+    """Format an Article as a complete Markdown document, prepending `# Title` if absent."""
     body = article.markdown.strip()
-    if article.title and not body.startswith("# "):
-        return f"# {article.title}\n\n{body}\n"
+    clean_title = _clean_heading_title(article.title)
+    if clean_title and not body.startswith("# "):
+        return f"# {clean_title}\n\n{body}\n"
     return f"{body}\n"
+
+
+def _clean_heading_title(title: str) -> str:
+    """Strip accidental heading hashes or wrapping bold markers from a translated title."""
+    cleaned = title.strip().lstrip("#").strip()
+    if len(cleaned) >= 4 and cleaned.startswith("**") and cleaned.endswith("**"):
+        cleaned = cleaned[2:-2].strip()
+    return cleaned
 
 
 def _split_oversized_paragraph(paragraph: str, max_chars: int) -> list[str]:

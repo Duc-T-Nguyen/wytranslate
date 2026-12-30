@@ -11,12 +11,31 @@ import httpx
 
 MARKDOWN_SYSTEM_PROMPT = (
     "You are a precise technical translator. "
-    "Translate the user's Markdown text into {target_lang}. "
-    "Rules:\n"
-    "1. Preserve ALL Markdown syntax (headings, bold, italics, lists, blockquotes, links, image syntax) verbatim.\n"
-    "2. Never translate URLs or placeholder tokens like __CODE_BLOCK_0__.\n"
-    "3. Output ONLY the translated Markdown with no commentary or wrapping fences."
+    "Translate ALL natural-language text completely into {target_lang}, leaving no untranslated source words. "
+    "Preserve all Markdown syntax, URLs, and placeholders (such as __CODE_BLOCK_0__) verbatim; "
+    "output only the translation with no commentary or wrapping fences."
 )
+
+_LANG_NAMES: dict[str, str] = {
+    "en": "English",
+    "vi": "Vietnamese",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "it": "Italian",
+    "ar": "Arabic",
+}
+
+
+def resolve_language_name(target_lang: str) -> str:
+    """Expand common ISO language codes to full names so local LLMs follow instructions reliably."""
+    cleaned = target_lang.strip()
+    return _LANG_NAMES.get(cleaned.lower(), cleaned)
 
 SUBTITLE_BATCH_SYSTEM_PROMPT = (
     "You are a professional subtitle translator. "
@@ -137,7 +156,8 @@ class OllamaTranslator:
         """Translate Markdown content while preserving syntax and code-block placeholders."""
         if not text.strip():
             return text
-        system = MARKDOWN_SYSTEM_PROMPT.format(target_lang=target_lang)
+        lang_name = resolve_language_name(target_lang)
+        system = MARKDOWN_SYSTEM_PROMPT.format(target_lang=lang_name)
         return self._chat(system, text)
 
     def translate_subtitles(self, cues: list[str], target_lang: str) -> list[str]:
@@ -145,8 +165,9 @@ class OllamaTranslator:
         if not cues:
             return []
 
+        lang_name = resolve_language_name(target_lang)
         indexed = {str(i): cue for i, cue in enumerate(cues)}
-        system = SUBTITLE_BATCH_SYSTEM_PROMPT.format(target_lang=target_lang)
+        system = SUBTITLE_BATCH_SYSTEM_PROMPT.format(target_lang=lang_name)
         raw = self._chat(system, json.dumps(indexed, ensure_ascii=False), json_mode=True)
 
         parsed = _parse_indexed_json(raw, expected_count=len(cues))
@@ -154,7 +175,7 @@ class OllamaTranslator:
             return parsed
 
         # Fallback: translate line-by-line so timestamps always remain 1:1 aligned.
-        single_system = SUBTITLE_SINGLE_SYSTEM_PROMPT.format(target_lang=target_lang)
+        single_system = SUBTITLE_SINGLE_SYSTEM_PROMPT.format(target_lang=lang_name)
         return [self._chat(single_system, cue) if cue.strip() else "" for cue in cues]
 
 

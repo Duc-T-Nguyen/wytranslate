@@ -27,7 +27,7 @@ from wytranslate.article import (
     translate_article,
 )
 from wytranslate.io_utils import slugify, write_markdown, write_srt
-from wytranslate.translate import OllamaTranslator
+from wytranslate.translate import OllamaTranslator, resolve_language_name
 from wytranslate.video import extract_audio, transcribe_audio, translate_subtitles, wrap_subtitle_text
 
 runner = CliRunner()
@@ -86,6 +86,45 @@ def test_write_markdown_and_srt(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_resolve_language_name() -> None:
+    assert resolve_language_name("en") == "English"
+    assert resolve_language_name("VI") == "Vietnamese"
+    assert resolve_language_name("Japanese") == "Japanese"
+
+
+def test_format_article_markdown_cleans_title_and_prepends_h1() -> None:
+    art = Article(url="https://example.com", title="**Translated Title**", markdown="Body paragraph.")
+    assert format_article_markdown(art) == "# Translated Title\n\nBody paragraph.\n"
+
+    art_hash = Article(url="https://example.com", title="## Another Title", markdown="Body.")
+    assert format_article_markdown(art_hash) == "# Another Title\n\nBody.\n"
+
+
+def test_cli_non_ascii_title_uses_translated_slug(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class CjkTranslator(FakeTranslator):
+        def translate_markdown(self, text: str, target_lang: str) -> str:
+            if text == "扎扎实实建设现代化产业体系":
+                return "Building a Modern Industrial System"
+            return f"[{target_lang}] {text}"
+
+    out_dir = tmp_path / "output"
+    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: CjkTranslator())
+    monkeypatch.setattr(
+        cli_mod,
+        "fetch_article",
+        lambda url: Article(url=url, title="扎扎实实建设现代化产业体系", markdown="内容。"),
+    )
+
+    result = runner.invoke(
+        cli_mod.app,
+        ["--url", "https://example.com/cjk", "--target-lang", "en", "--out", str(out_dir)],
+    )
+    assert result.exit_code == 0, result.stdout
+    expected = out_dir / "building-a-modern-industrial-system.en.md"
+    assert expected.exists()
+    assert expected.read_text(encoding="utf-8").startswith("# Building a Modern Industrial System\n\n")
+
+
 def test_ollama_check_health() -> None:
     ok_transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"models": []}))
     ok_translator = OllamaTranslator(client=httpx.Client(transport=ok_transport))
@@ -115,6 +154,21 @@ def test_ollama_translate_markdown_and_retry() -> None:
     result = translator.translate_markdown("Hello **world**", "vi")
     assert result == "VI: Hello **world**"
     assert attempts["count"] == 2
+
+
+def test_ollama_retry_exhausted_raises_runtime_error() -> None:
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        return httpx.Response(502, text="bad gateway")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OllamaTranslator(max_retries=2, retry_delay=0.0, client=client)
+
+    with pytest.raises(RuntimeError, match="failed after 3 attempts"):
+        translator.translate_markdown("Hello", "vi")
+    assert attempts["count"] == 3
 
 
 def test_ollama_translate_subtitles_valid_and_fenced_json() -> None:
@@ -152,6 +206,25 @@ def test_ollama_translate_subtitles_falls_back_on_malformed_json() -> None:
 
     assert out == ["fallback:Line A", "fallback:Line B"]
     assert calls == [True, False, False]
+
+
+def test_ollama_translate_subtitles_falls_back_on_non_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("format") == "json":
+            return httpx.Response(200, json={"message": {"content": "Sure! Here are your subtitles:"}})
+        text = body["messages"][1]["content"]
+        return httpx.Response(200, json={"message": {"content": f"vi:{text}"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OllamaTranslator(retry_delay=0.0, client=client)
+    cues = [
+        srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=2), content="Hello"),
+        srt.Subtitle(index=2, start=timedelta(seconds=2), end=timedelta(seconds=4), content="World"),
+    ]
+    translated = translate_subtitles(cues, translator, target_lang="vi", batch_size=10)
+    assert [c.content for c in translated] == ["vi:Hello", "vi:World"]
+    assert [(c.start, c.end) for c in translated] == [(c.start, c.end) for c in cues]
 
 
 # ---------------------------------------------------------------------------
@@ -425,3 +498,86 @@ def test_cli_full_pipeline_end_to_end(tmp_path: Path, monkeypatch: pytest.Monkey
     assert parsed_vi_srt[0].content == "[vi] Hi there"
     assert parsed_vi_srt[0].start == timedelta(seconds=0)
     assert parsed_vi_srt[0].end == timedelta(seconds=2)
+
+
+def test_cli_url_only_skips_ffmpeg_and_omits_source_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_dir = tmp_path / "url_only"
+    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator())
+    # Even when ffmpeg is missing, --url alone must succeed.
+    monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: False)
+    monkeypatch.setattr(
+        cli_mod,
+        "fetch_article",
+        lambda url: Article(url=url, title="Solo Post", markdown="Only an article."),
+    )
+
+    result = runner.invoke(
+        cli_mod.app,
+        ["--url", "https://example.com/solo", "--target-lang", "vi", "--out", str(out_dir)],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert (out_dir / "solo-post.vi.md").exists()
+    assert not (out_dir / "solo-post.source.md").exists()
+
+
+def test_cli_video_only_runs_without_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    video_file = tmp_path / "short.mp4"
+    video_file.write_bytes(b"fake-mp4")
+    out_dir = tmp_path / "video_only"
+
+    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator())
+    monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: True)
+    monkeypatch.setattr(cli_mod, "extract_audio", lambda src, dst: dst)
+    monkeypatch.setattr(
+        cli_mod,
+        "transcribe_audio",
+        lambda wav, whisper_model: [
+            srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=1), content="Clip"),
+        ],
+    )
+
+    result = runner.invoke(
+        cli_mod.app,
+        ["--video", str(video_file), "--target-lang", "es", "--out", str(out_dir), "--keep-source"],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert (out_dir / "short.es.srt").exists()
+    assert (out_dir / "short.source.srt").exists()
+
+
+def test_cli_preflight_blocks_when_ffmpeg_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video_file = tmp_path / "clip.mp4"
+    video_file.write_bytes(b"fake-mp4")
+    started = {"called": False}
+
+    monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: False)
+    monkeypatch.setattr(cli_mod, "extract_audio", lambda *a, **kw: started.__setitem__("called", True))
+
+    result = runner.invoke(
+        cli_mod.app,
+        ["--video", str(video_file), "--target-lang", "vi", "--out", str(tmp_path / "out")],
+    )
+    assert result.exit_code == 1
+    assert "ffmpeg is not installed" in result.stdout
+    assert started["called"] is False
+
+
+def test_cli_preflight_blocks_when_ollama_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = {"called": False}
+
+    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator(healthy=False))
+    monkeypatch.setattr(cli_mod, "fetch_article", lambda *a, **kw: started.__setitem__("called", True))
+
+    result = runner.invoke(
+        cli_mod.app,
+        ["--url", "https://example.com/post", "--target-lang", "vi", "--out", str(tmp_path / "out")],
+    )
+    assert result.exit_code == 1
+    assert "Could not reach Ollama" in result.stdout
+    assert started["called"] is False
