@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from wytranslate import article as article_mod
 from wytranslate import cli as cli_mod
+from wytranslate import pipeline as pipeline_mod
 from wytranslate import video as video_mod
 from wytranslate.article import (
     Article,
@@ -27,6 +28,7 @@ from wytranslate.article import (
     translate_article,
 )
 from wytranslate.io_utils import slugify, write_markdown, write_srt
+from wytranslate.pipeline import PipelineConfig, ProgressEvent, run_pipeline
 from wytranslate.translate import OllamaTranslator, resolve_language_name
 from wytranslate.video import extract_audio, transcribe_audio, translate_subtitles, wrap_subtitle_text
 
@@ -110,7 +112,7 @@ def test_cli_non_ascii_title_uses_translated_slug(tmp_path: Path, monkeypatch: p
     out_dir = tmp_path / "output"
     monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: CjkTranslator())
     monkeypatch.setattr(
-        cli_mod,
+        pipeline_mod,
         "fetch_article",
         lambda url: Article(url=url, title="扎扎实实建设现代化产业体系", markdown="内容。"),
     )
@@ -450,13 +452,13 @@ def test_cli_full_pipeline_end_to_end(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: fake_translator)
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: True)
     monkeypatch.setattr(
-        cli_mod,
+        pipeline_mod,
         "fetch_article",
         lambda url: Article(url=url, title="Test Article", markdown="Hello world.\n\n```py\nx = 1\n```"),
     )
-    monkeypatch.setattr(cli_mod, "extract_audio", lambda src, dst: dst)
+    monkeypatch.setattr(pipeline_mod, "extract_audio", lambda src, dst: dst)
     monkeypatch.setattr(
-        cli_mod,
+        pipeline_mod,
         "transcribe_audio",
         lambda wav, whisper_model: [
             srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=2), content="Hi there"),
@@ -508,7 +510,7 @@ def test_cli_url_only_skips_ffmpeg_and_omits_source_by_default(
     # Even when ffmpeg is missing, --url alone must succeed.
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: False)
     monkeypatch.setattr(
-        cli_mod,
+        pipeline_mod,
         "fetch_article",
         lambda url: Article(url=url, title="Solo Post", markdown="Only an article."),
     )
@@ -529,9 +531,9 @@ def test_cli_video_only_runs_without_url(tmp_path: Path, monkeypatch: pytest.Mon
 
     monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator())
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: True)
-    monkeypatch.setattr(cli_mod, "extract_audio", lambda src, dst: dst)
+    monkeypatch.setattr(pipeline_mod, "extract_audio", lambda src, dst: dst)
     monkeypatch.setattr(
-        cli_mod,
+        pipeline_mod,
         "transcribe_audio",
         lambda wav, whisper_model: [
             srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=1), content="Clip"),
@@ -553,7 +555,7 @@ def test_cli_preflight_blocks_when_ffmpeg_missing(tmp_path: Path, monkeypatch: p
     started = {"called": False}
 
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: False)
-    monkeypatch.setattr(cli_mod, "extract_audio", lambda *a, **kw: started.__setitem__("called", True))
+    monkeypatch.setattr(pipeline_mod, "extract_audio", lambda *a, **kw: started.__setitem__("called", True))
 
     result = runner.invoke(
         cli_mod.app,
@@ -570,7 +572,7 @@ def test_cli_preflight_blocks_when_ollama_unreachable(
     started = {"called": False}
 
     monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator(healthy=False))
-    monkeypatch.setattr(cli_mod, "fetch_article", lambda *a, **kw: started.__setitem__("called", True))
+    monkeypatch.setattr(pipeline_mod, "fetch_article", lambda *a, **kw: started.__setitem__("called", True))
 
     result = runner.invoke(
         cli_mod.app,
@@ -579,3 +581,73 @@ def test_cli_preflight_blocks_when_ollama_unreachable(
     assert result.exit_code == 1
     assert "Could not reach Ollama" in result.stdout
     assert started["called"] is False
+
+
+# ---------------------------------------------------------------------------
+# pipeline.py direct unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_run_pipeline_emits_ordered_progress_and_returns_in_memory_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video_file = tmp_path / "clip.mp4"
+    video_file.write_bytes(b"fake-mp4")
+    events: list[ProgressEvent] = []
+
+    monkeypatch.setattr(
+        pipeline_mod,
+        "fetch_article",
+        lambda url: Article(url=url, title="Pipeline Post", markdown="Hello pipeline."),
+    )
+    monkeypatch.setattr(pipeline_mod, "extract_audio", lambda src, dst: dst)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "transcribe_audio",
+        lambda wav, whisper_model: [
+            srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=2), content="Hi"),
+        ],
+    )
+
+    result = run_pipeline(
+        PipelineConfig(
+            url="https://example.com/p",
+            video=video_file,
+            target_lang="vi",
+            out_dir=tmp_path / "out",
+            keep_source=True,
+        ),
+        translator=FakeTranslator(),
+        on_progress=events.append,
+    )
+
+    assert [(e.stage, e.status) for e in events] == [
+        ("fetching_article", "started"),
+        ("fetching_article", "completed"),
+        ("translating_article", "started"),
+        ("translating_article", "completed"),
+        ("extracting_audio", "started"),
+        ("extracting_audio", "completed"),
+        ("transcribing", "started"),
+        ("transcribing", "completed"),
+        ("translating_subtitles", "started"),
+        ("translating_subtitles", "completed"),
+    ]
+    assert events[-1].fraction == pytest.approx(1.0)
+    assert result.article_md_path is not None and result.article_md_path.exists()
+    assert result.subtitle_srt_path is not None and result.subtitle_srt_path.exists()
+    assert result.source_markdown is not None and "Hello pipeline." in result.source_markdown
+    assert result.translated_markdown is not None and "[vi] Hello pipeline." in result.translated_markdown
+    assert result.source_srt is not None and "Hi" in result.source_srt
+    assert result.translated_srt is not None and "[vi] Hi" in result.translated_srt
+
+
+def test_run_pipeline_validates_inputs(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Provide at least one"):
+        run_pipeline(PipelineConfig(out_dir=tmp_path), translator=FakeTranslator())
+
+    with pytest.raises(FileNotFoundError, match="Video file not found"):
+        run_pipeline(
+            PipelineConfig(video=tmp_path / "missing.mp4", out_dir=tmp_path),
+            translator=FakeTranslator(),
+        )

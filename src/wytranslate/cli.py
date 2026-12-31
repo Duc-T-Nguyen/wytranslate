@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.progress import Progress, SpinnerColumn, TaskID, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from wytranslate import __version__
-from wytranslate.article import fetch_article, format_article_markdown, translate_article
-from wytranslate.io_utils import slugify, write_markdown, write_srt
+from wytranslate.pipeline import PipelineConfig, ProgressEvent, run_pipeline
 from wytranslate.translate import OllamaTranslator
-from wytranslate.video import check_ffmpeg, extract_audio, transcribe_audio, translate_subtitles
+from wytranslate.video import check_ffmpeg
 
 app = typer.Typer(
     name="wytranslate",
@@ -88,7 +86,6 @@ def run(
         raise typer.Exit(code=1)
 
     out.mkdir(parents=True, exist_ok=True)
-    lang_slug = slugify(target_lang, fallback="out")
 
     summary_lines = [
         f"[bold]Target language:[/bold] {target_lang}",
@@ -124,7 +121,14 @@ def run(
         )
         raise typer.Exit(code=1)
 
-    written_files: list[tuple[str, Path]] = []
+    config = PipelineConfig(
+        url=url,
+        video=video,
+        target_lang=target_lang,
+        out_dir=out,
+        whisper_model=whisper_model,
+        keep_source=keep_source,
+    )
 
     try:
         with Progress(
@@ -134,76 +138,22 @@ def run(
             console=console,
             transient=False,
         ) as progress:
-            if url:
-                fetch_task = progress.add_task("[bold cyan]Fetching article...[/bold cyan]", total=1)
-                article = fetch_article(url)
-                progress.update(fetch_task, completed=1, description="[green]✓ Fetching article[/green]")
+            task_ids: dict[str, TaskID] = {}
 
-                translate_art_task = progress.add_task(
-                    f"[bold cyan]Translating article to {target_lang}...[/bold cyan]", total=1
-                )
-                translated_article = translate_article(article, translator, target_lang)
-                progress.update(
-                    translate_art_task,
-                    completed=1,
-                    description=f"[green]✓ Translating article ({target_lang})[/green]",
-                )
-
-                # Prefer an ASCII slug from the source title; if non-ASCII, use the translated title.
-                article_slug = slugify(article.title, fallback="") or slugify(
-                    translated_article.title, fallback="article"
-                )
-
-                if keep_source:
-                    src_md = write_markdown(
-                        out / f"{article_slug}.source.md",
-                        format_article_markdown(article),
+            def handle_progress(event: ProgressEvent) -> None:
+                if event.status == "started":
+                    task_ids[event.stage] = progress.add_task(
+                        f"[bold cyan]{event.message}[/bold cyan]",
+                        total=1,
                     )
-                    written_files.append(("Source Markdown", src_md))
-
-                out_md = write_markdown(
-                    out / f"{article_slug}.{lang_slug}.md",
-                    format_article_markdown(translated_article),
-                )
-                written_files.append(("Translated Markdown", out_md))
-
-            if video is not None:
-                with tempfile.TemporaryDirectory(prefix="wytranslate_") as tmpdir:
-                    wav_path = Path(tmpdir) / f"{video.stem}.wav"
-                    extract_task = progress.add_task("[bold cyan]Extracting audio...[/bold cyan]", total=1)
-                    extract_audio(video, wav_path)
+                elif event.stage in task_ids:
                     progress.update(
-                        extract_task,
+                        task_ids[event.stage],
                         completed=1,
-                        description="[green]✓ Extracting audio[/green]",
+                        description=f"[green]✓ {event.message}[/green]",
                     )
 
-                    transcribe_task = progress.add_task("[bold cyan]Transcribing...[/bold cyan]", total=1)
-                    source_subtitles = transcribe_audio(wav_path, whisper_model=whisper_model)
-                    progress.update(
-                        transcribe_task,
-                        completed=1,
-                        description=f"[green]✓ Transcribing ({len(source_subtitles)} cues)[/green]",
-                    )
-
-                if keep_source:
-                    src_srt = write_srt(out / f"{video.stem}.source.srt", source_subtitles)
-                    written_files.append(("Source Subtitles", src_srt))
-
-                translate_srt_task = progress.add_task(
-                    f"[bold cyan]Translating subtitles ({len(source_subtitles)} cues) "
-                    f"to {target_lang}...[/bold cyan]",
-                    total=1,
-                )
-                translated_subtitles = translate_subtitles(source_subtitles, translator, target_lang)
-                progress.update(
-                    translate_srt_task,
-                    completed=1,
-                    description=f"[green]✓ Translating subtitles ({target_lang})[/green]",
-                )
-
-                out_srt = write_srt(out / f"{video.stem}.{lang_slug}.srt", translated_subtitles)
-                written_files.append(("Translated Subtitles", out_srt))
+            result = run_pipeline(config, translator, on_progress=handle_progress)
     except Exception as exc:
         console.print(f"[red]Pipeline failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -211,6 +161,6 @@ def run(
     table = Table(title="Generated Outputs", show_lines=False)
     table.add_column("Type", style="bold green")
     table.add_column("Path", style="white")
-    for label, path in written_files:
-        table.add_row(label, str(path))
+    for item in result.written_files:
+        table.add_row(item.label, str(item.path))
     console.print(table)
