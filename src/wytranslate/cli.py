@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
@@ -13,7 +14,7 @@ from rich.table import Table
 
 from wytranslate import __version__
 from wytranslate.pipeline import PipelineConfig, ProgressEvent, run_pipeline
-from wytranslate.translate import OllamaTranslator
+from wytranslate.translate import TranslationConfig, create_translator
 from wytranslate.video import check_ffmpeg
 
 app = typer.Typer(
@@ -48,13 +49,17 @@ def run(
         Path,
         typer.Option("--out", "-o", help="Output directory for translated files."),
     ] = Path("output"),
+    engine: Annotated[
+        Literal["ollama", "openai-compat"],
+        typer.Option("--engine", "-e", help="Translation backend: 'ollama' or 'openai-compat'."),
+    ] = "ollama",
     model: Annotated[
         str,
-        typer.Option("--model", "-m", help="Local Ollama model name for translation."),
+        typer.Option("--model", "-m", help="Local model name for translation."),
     ] = "qwen2.5:7b",
     ollama_url: Annotated[
         str,
-        typer.Option("--ollama-url", help="Base URL for the local Ollama server."),
+        typer.Option("--ollama-url", "--base-url", help="Base URL for the local translation server."),
     ] = "http://localhost:11434",
     whisper_model: Annotated[
         str,
@@ -90,7 +95,7 @@ def run(
     summary_lines = [
         f"[bold]Target language:[/bold] {target_lang}",
         f"[bold]Output dir:[/bold] {out.resolve()}",
-        f"[bold]Translator:[/bold] Ollama ({model} @ {ollama_url})",
+        f"[bold]Translator:[/bold] {engine} ({model} @ {ollama_url})",
         f"[bold]Keep source:[/bold] {keep_source}",
     ]
     if url:
@@ -113,11 +118,23 @@ def run(
         )
         raise typer.Exit(code=1)
 
-    translator = OllamaTranslator(model=model, base_url=ollama_url)
-    if not translator.check_health():
+    translator = create_translator(
+        TranslationConfig(
+            engine=engine,
+            model=model,
+            base_url=ollama_url,
+            api_key=os.environ.get("WYTRANSLATE_API_KEY"),
+        )
+    )
+    if hasattr(translator, "check_health_detail"):
+        health = translator.check_health_detail()
+        if not health.ok:
+            console.print(f"[red]Error:[/red] {health.message}")
+            raise typer.Exit(code=1)
+    elif not translator.check_health():
         console.print(
-            f"[red]Error:[/red] Could not reach Ollama at {ollama_url}. "
-            "Start Ollama and ensure your model is pulled (e.g. [bold]ollama pull qwen2.5:7b[/bold])."
+            f"[red]Error:[/red] Could not reach {engine} at {ollama_url}. "
+            f"Ensure the server is running and '{model}' is available."
         )
         raise typer.Exit(code=1)
 

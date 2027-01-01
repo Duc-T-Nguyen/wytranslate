@@ -1,11 +1,12 @@
-"""Translation engine interfaces and local Ollama client."""
+"""Translation engine interfaces, config, factory, and self-hosted backends."""
 
 from __future__ import annotations
 
 import json
 import re
 import time
-from typing import Protocol
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
 
 import httpx
 
@@ -56,6 +57,31 @@ SUBTITLE_SINGLE_SYSTEM_PROMPT = (
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
+EngineName = Literal["ollama", "openai-compat"]
+
+
+@dataclass(slots=True)
+class TranslationConfig:
+    """Configuration for constructing a self-hosted translation backend."""
+
+    engine: EngineName = "ollama"
+    model: str = "qwen2.5:7b"
+    base_url: str = "http://localhost:11434"
+    temperature: float = 0.1
+    timeout: float = 120.0
+    max_retries: int = 2
+    retry_delay: float = 1.0
+    api_key: str | None = None
+
+
+@dataclass(slots=True)
+class HealthStatus:
+    """Detailed health check result including model availability."""
+
+    ok: bool
+    message: str
+    available_models: list[str] = field(default_factory=list)
+
 
 class Translator(Protocol):
     """Protocol for pluggable self-hosted translation backends."""
@@ -73,13 +99,14 @@ class Translator(Protocol):
         ...
 
 
-class OllamaTranslator:
-    """Local LLM translator backed by an Ollama HTTP server."""
+class _BaseChatTranslator:
+    """Shared chat-based translation logic for self-hosted LLM servers."""
 
     def __init__(
         self,
-        model: str = "qwen2.5:7b",
-        base_url: str = "http://localhost:11434",
+        model: str,
+        base_url: str,
+        temperature: float = 0.1,
         timeout: float = 120.0,
         max_retries: int = 2,
         retry_delay: float = 1.0,
@@ -87,6 +114,7 @@ class OllamaTranslator:
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.temperature = temperature
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_delay = retry_delay
@@ -101,6 +129,77 @@ class OllamaTranslator:
         if self._client is None:
             client.close()
 
+    def _chat(
+        self,
+        system_prompt: str,
+        user_content: str,
+        *,
+        json_mode: bool = False,
+    ) -> str:
+        raise NotImplementedError
+
+    def translate_markdown(self, text: str, target_lang: str) -> str:
+        """Translate Markdown content while preserving syntax and code-block placeholders."""
+        if not text.strip():
+            return text
+        lang_name = resolve_language_name(target_lang)
+        system = MARKDOWN_SYSTEM_PROMPT.format(target_lang=lang_name)
+        return self._chat(system, text)
+
+    def translate_subtitles(self, cues: list[str], target_lang: str) -> list[str]:
+        """Translate subtitle cues as indexed JSON, falling back to per-cue translation if malformed."""
+        if not cues:
+            return []
+
+        lang_name = resolve_language_name(target_lang)
+        indexed = {str(i): cue for i, cue in enumerate(cues)}
+        system = SUBTITLE_BATCH_SYSTEM_PROMPT.format(target_lang=lang_name)
+        raw = self._chat(system, json.dumps(indexed, ensure_ascii=False), json_mode=True)
+
+        parsed = _parse_indexed_json(raw, expected_count=len(cues))
+        if parsed is not None:
+            return parsed
+
+        # Fallback: translate line-by-line so timestamps always remain 1:1 aligned.
+        single_system = SUBTITLE_SINGLE_SYSTEM_PROMPT.format(target_lang=lang_name)
+        return [self._chat(single_system, cue) if cue.strip() else "" for cue in cues]
+
+
+class OllamaTranslator(_BaseChatTranslator):
+    """Local LLM translator backed by an Ollama HTTP server."""
+
+    def __init__(
+        self,
+        model: str = "qwen2.5:7b",
+        base_url: str = "http://localhost:11434",
+        temperature: float = 0.1,
+        timeout: float = 120.0,
+        max_retries: int = 2,
+        retry_delay: float = 1.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        super().__init__(
+            model=model,
+            base_url=base_url,
+            temperature=temperature,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            client=client,
+        )
+
+    def list_models(self) -> list[str]:
+        """Return model names currently pulled in the local Ollama instance."""
+        client = self._get_client()
+        try:
+            response = client.get(f"{self.base_url}/api/tags", timeout=5.0)
+            response.raise_for_status()
+            data = response.json()
+            models = data.get("models", [])
+            return [m["name"] for m in models if isinstance(m, dict) and isinstance(m.get("name"), str)]
+        finally:
+            self._close_if_owned(client)
+
     def check_health(self) -> bool:
         """Return True if the local Ollama server is reachable."""
         client = self._get_client()
@@ -111,6 +210,31 @@ class OllamaTranslator:
             return False
         finally:
             self._close_if_owned(client)
+
+    def check_health_detail(self) -> HealthStatus:
+        """Verify both Ollama reachability and that the configured model is pulled."""
+        try:
+            models = self.list_models()
+        except (httpx.HTTPError, ValueError):
+            return HealthStatus(
+                ok=False,
+                message=(
+                    f"Could not reach Ollama at {self.base_url}. "
+                    f"Start Ollama and ensure your model is pulled (e.g. ollama pull {self.model})."
+                ),
+            )
+
+        if not _model_is_available(self.model, models):
+            return HealthStatus(
+                ok=False,
+                message=(
+                    f"Ollama is running at {self.base_url}, but model '{self.model}' is not pulled. "
+                    f"Run: ollama pull {self.model}"
+                ),
+                available_models=models,
+            )
+
+        return HealthStatus(ok=True, message="Ollama is ready.", available_models=models)
 
     def _chat(
         self,
@@ -126,7 +250,7 @@ class OllamaTranslator:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            "options": {"temperature": 0.1},
+            "options": {"temperature": self.temperature},
         }
         if json_mode:
             payload["format"] = "json"
@@ -154,31 +278,160 @@ class OllamaTranslator:
             f"Ollama request failed after {self.max_retries + 1} attempts: {last_error}"
         ) from last_error
 
-    def translate_markdown(self, text: str, target_lang: str) -> str:
-        """Translate Markdown content while preserving syntax and code-block placeholders."""
-        if not text.strip():
-            return text
-        lang_name = resolve_language_name(target_lang)
-        system = MARKDOWN_SYSTEM_PROMPT.format(target_lang=lang_name)
-        return self._chat(system, text)
 
-    def translate_subtitles(self, cues: list[str], target_lang: str) -> list[str]:
-        """Translate subtitle cues as indexed JSON, falling back to per-cue translation if malformed."""
-        if not cues:
-            return []
+class OpenAICompatTranslator(_BaseChatTranslator):
+    """Self-hosted OpenAI-compatible chat translator (LM Studio, llama.cpp server, vLLM)."""
 
-        lang_name = resolve_language_name(target_lang)
-        indexed = {str(i): cue for i, cue in enumerate(cues)}
-        system = SUBTITLE_BATCH_SYSTEM_PROMPT.format(target_lang=lang_name)
-        raw = self._chat(system, json.dumps(indexed, ensure_ascii=False), json_mode=True)
+    def __init__(
+        self,
+        model: str = "qwen2.5:7b",
+        base_url: str = "http://localhost:1234/v1",
+        temperature: float = 0.1,
+        timeout: float = 120.0,
+        max_retries: int = 2,
+        retry_delay: float = 1.0,
+        api_key: str | None = None,
+        client: httpx.Client | None = None,
+    ) -> None:
+        normalized = base_url.rstrip("/")
+        if not normalized.endswith("/v1"):
+            normalized = f"{normalized}/v1"
+        super().__init__(
+            model=model,
+            base_url=normalized,
+            temperature=temperature,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            client=client,
+        )
+        self.api_key = api_key
 
-        parsed = _parse_indexed_json(raw, expected_count=len(cues))
-        if parsed is not None:
-            return parsed
+    def _headers(self) -> dict[str, str]:
+        if self.api_key:
+            return {"Authorization": f"Bearer {self.api_key}"}
+        return {}
 
-        # Fallback: translate line-by-line so timestamps always remain 1:1 aligned.
-        single_system = SUBTITLE_SINGLE_SYSTEM_PROMPT.format(target_lang=lang_name)
-        return [self._chat(single_system, cue) if cue.strip() else "" for cue in cues]
+    def list_models(self) -> list[str]:
+        """Return model IDs advertised by the OpenAI-compatible `/v1/models` endpoint."""
+        client = self._get_client()
+        try:
+            response = client.get(f"{self.base_url}/models", headers=self._headers(), timeout=5.0)
+            response.raise_for_status()
+            data = response.json()
+            models = data.get("data", [])
+            return [m["id"] for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)]
+        finally:
+            self._close_if_owned(client)
+
+    def check_health(self) -> bool:
+        """Return True if the OpenAI-compatible server responds to `/v1/models`."""
+        client = self._get_client()
+        try:
+            response = client.get(f"{self.base_url}/models", headers=self._headers(), timeout=5.0)
+            return response.status_code == 200
+        except httpx.HTTPError:
+            return False
+        finally:
+            self._close_if_owned(client)
+
+    def check_health_detail(self) -> HealthStatus:
+        """Verify reachability of the OpenAI-compatible server."""
+        try:
+            models = self.list_models()
+        except (httpx.HTTPError, ValueError):
+            return HealthStatus(
+                ok=False,
+                message=f"Could not reach OpenAI-compatible server at {self.base_url}.",
+            )
+        return HealthStatus(ok=True, message="OpenAI-compatible server is ready.", available_models=models)
+
+    def _chat(
+        self,
+        system_prompt: str,
+        user_content: str,
+        *,
+        json_mode: bool = False,
+    ) -> str:
+        payload: dict[str, object] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        last_error: Exception | None = None
+        client = self._get_client()
+        try:
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = client.post(
+                        f"{self.base_url}/chat/completions",
+                        json=payload,
+                        headers=self._headers(),
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    choices = data.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        raise ValueError(f"Unexpected OpenAI-compatible response payload: {data}")
+                    content = choices[0].get("message", {}).get("content")
+                    if not isinstance(content, str):
+                        raise ValueError(f"Unexpected OpenAI-compatible message payload: {data}")
+                    return content.strip()
+                except (httpx.HTTPError, ValueError) as exc:
+                    last_error = exc
+                    if attempt < self.max_retries and self.retry_delay > 0:
+                        time.sleep(self.retry_delay * (attempt + 1))
+        finally:
+            self._close_if_owned(client)
+
+        raise RuntimeError(
+            f"OpenAI-compatible request failed after {self.max_retries + 1} attempts: {last_error}"
+        ) from last_error
+
+
+def create_translator(
+    config: TranslationConfig,
+    *,
+    client: httpx.Client | None = None,
+) -> OllamaTranslator | OpenAICompatTranslator:
+    """Factory that constructs the configured self-hosted translation backend."""
+    if config.engine == "ollama":
+        return OllamaTranslator(
+            model=config.model,
+            base_url=config.base_url,
+            temperature=config.temperature,
+            timeout=config.timeout,
+            max_retries=config.max_retries,
+            retry_delay=config.retry_delay,
+            client=client,
+        )
+    if config.engine == "openai-compat":
+        return OpenAICompatTranslator(
+            model=config.model,
+            base_url=config.base_url,
+            temperature=config.temperature,
+            timeout=config.timeout,
+            max_retries=config.max_retries,
+            retry_delay=config.retry_delay,
+            api_key=config.api_key,
+            client=client,
+        )
+    raise ValueError(f"Unsupported translation engine: {config.engine!r}")
+
+
+def _model_is_available(requested: str, available: list[str]) -> bool:
+    """Check if requested Ollama model exists in pulled tags (matching optional `:latest`)."""
+    if requested in available:
+        return True
+    if ":" not in requested and f"{requested}:latest" in available:
+        return True
+    return False
 
 
 def _parse_indexed_json(raw: str, expected_count: int) -> list[str] | None:

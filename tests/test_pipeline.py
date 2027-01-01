@@ -29,7 +29,14 @@ from wytranslate.article import (
 )
 from wytranslate.io_utils import slugify, write_markdown, write_srt
 from wytranslate.pipeline import PipelineConfig, ProgressEvent, run_pipeline
-from wytranslate.translate import OllamaTranslator, resolve_language_name
+from wytranslate.translate import (
+    HealthStatus,
+    OllamaTranslator,
+    OpenAICompatTranslator,
+    TranslationConfig,
+    create_translator,
+    resolve_language_name,
+)
 from wytranslate.video import extract_audio, transcribe_audio, translate_subtitles, wrap_subtitle_text
 
 runner = CliRunner()
@@ -110,7 +117,7 @@ def test_cli_non_ascii_title_uses_translated_slug(tmp_path: Path, monkeypatch: p
             return f"[{target_lang}] {text}"
 
     out_dir = tmp_path / "output"
-    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: CjkTranslator())
+    monkeypatch.setattr(cli_mod, "create_translator", lambda cfg: CjkTranslator())
     monkeypatch.setattr(
         pipeline_mod,
         "fetch_article",
@@ -135,6 +142,60 @@ def test_ollama_check_health() -> None:
     fail_transport = httpx.MockTransport(lambda req: httpx.Response(503))
     fail_translator = OllamaTranslator(client=httpx.Client(transport=fail_transport))
     assert fail_translator.check_health() is False
+
+
+def test_ollama_check_health_detail_verifies_pulled_model() -> None:
+    pulled_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"models": [{"name": "qwen2.5:7b"}, {"name": "llama3:latest"}]})
+    )
+    ok_exact = OllamaTranslator(model="qwen2.5:7b", client=httpx.Client(transport=pulled_transport))
+    detail_exact = ok_exact.check_health_detail()
+    assert detail_exact.ok is True
+    assert detail_exact.available_models == ["qwen2.5:7b", "llama3:latest"]
+
+    ok_latest = OllamaTranslator(model="llama3", client=httpx.Client(transport=pulled_transport))
+    assert ok_latest.check_health_detail().ok is True
+
+    missing = OllamaTranslator(model="gemma3:12b", client=httpx.Client(transport=pulled_transport))
+    detail_missing = missing.check_health_detail()
+    assert detail_missing.ok is False
+    assert "ollama pull gemma3:12b" in detail_missing.message
+
+    down_transport = httpx.MockTransport(lambda req: httpx.Response(503))
+    down = OllamaTranslator(model="qwen2.5:7b", client=httpx.Client(transport=down_transport))
+    assert down.check_health_detail().ok is False
+
+
+def test_create_translator_factory_and_openai_compat() -> None:
+    ollama = create_translator(TranslationConfig(engine="ollama", model="qwen2.5:7b"))
+    assert isinstance(ollama, OllamaTranslator)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer test-token"
+        if request.url.path.endswith("/v1/models"):
+            return httpx.Response(200, json={"data": [{"id": "local-model"}]})
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "local-model"
+        text = body["messages"][1]["content"]
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"ES: {text}"}}]})
+
+    compat = create_translator(
+        TranslationConfig(
+            engine="openai-compat",
+            model="local-model",
+            base_url="http://localhost:1234",
+            api_key="test-token",
+            retry_delay=0.0,
+        ),
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert isinstance(compat, OpenAICompatTranslator)
+    assert compat.check_health() is True
+    assert compat.check_health_detail().available_models == ["local-model"]
+    assert compat.translate_markdown("Hello", "es") == "ES: Hello"
+
+    with pytest.raises(ValueError, match="Unsupported translation engine"):
+        create_translator(TranslationConfig(engine="unknown"))  # type: ignore[arg-type]
 
 
 def test_ollama_translate_markdown_and_retry() -> None:
@@ -449,7 +510,7 @@ def test_cli_full_pipeline_end_to_end(tmp_path: Path, monkeypatch: pytest.Monkey
     out_dir = tmp_path / "output"
 
     fake_translator = FakeTranslator(healthy=True)
-    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: fake_translator)
+    monkeypatch.setattr(cli_mod, "create_translator", lambda cfg: fake_translator)
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: True)
     monkeypatch.setattr(
         pipeline_mod,
@@ -506,7 +567,7 @@ def test_cli_url_only_skips_ffmpeg_and_omits_source_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     out_dir = tmp_path / "url_only"
-    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator())
+    monkeypatch.setattr(cli_mod, "create_translator", lambda cfg: FakeTranslator())
     # Even when ffmpeg is missing, --url alone must succeed.
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: False)
     monkeypatch.setattr(
@@ -529,7 +590,7 @@ def test_cli_video_only_runs_without_url(tmp_path: Path, monkeypatch: pytest.Mon
     video_file.write_bytes(b"fake-mp4")
     out_dir = tmp_path / "video_only"
 
-    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator())
+    monkeypatch.setattr(cli_mod, "create_translator", lambda cfg: FakeTranslator())
     monkeypatch.setattr(cli_mod, "check_ffmpeg", lambda: True)
     monkeypatch.setattr(pipeline_mod, "extract_audio", lambda src, dst: dst)
     monkeypatch.setattr(
@@ -571,7 +632,7 @@ def test_cli_preflight_blocks_when_ollama_unreachable(
 ) -> None:
     started = {"called": False}
 
-    monkeypatch.setattr(cli_mod, "OllamaTranslator", lambda model, base_url: FakeTranslator(healthy=False))
+    monkeypatch.setattr(cli_mod, "create_translator", lambda cfg: FakeTranslator(healthy=False))
     monkeypatch.setattr(pipeline_mod, "fetch_article", lambda *a, **kw: started.__setitem__("called", True))
 
     result = runner.invoke(
@@ -579,8 +640,34 @@ def test_cli_preflight_blocks_when_ollama_unreachable(
         ["--url", "https://example.com/post", "--target-lang", "vi", "--out", str(tmp_path / "out")],
     )
     assert result.exit_code == 1
-    assert "Could not reach Ollama" in result.stdout
+    assert "Could not reach ollama" in result.stdout
     assert started["called"] is False
+
+
+def test_cli_preflight_blocks_when_model_not_pulled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class MissingModelTranslator(FakeTranslator):
+        def check_health_detail(self) -> HealthStatus:
+            return HealthStatus(
+                ok=False,
+                message=(
+                    "Ollama is running, but model 'gemma3:12b' is not pulled. Run: ollama pull gemma3:12b"
+                ),
+            )
+
+    monkeypatch.setattr(cli_mod, "create_translator", lambda cfg: MissingModelTranslator())
+    result = runner.invoke(
+        cli_mod.app,
+        [
+            "--url",
+            "https://example.com/post",
+            "--model",
+            "gemma3:12b",
+            "--out",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "ollama pull gemma3:12b" in " ".join(result.stdout.split())
 
 
 # ---------------------------------------------------------------------------
