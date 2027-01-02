@@ -14,7 +14,7 @@ from rich.table import Table
 
 from wytranslate import __version__
 from wytranslate.pipeline import PipelineConfig, ProgressEvent, run_pipeline
-from wytranslate.translate import TranslationConfig, create_translator
+from wytranslate.translate import TranslationConfig, create_translator, load_glossary
 from wytranslate.video import check_ffmpeg
 
 app = typer.Typer(
@@ -65,6 +65,14 @@ def run(
         str,
         typer.Option("--whisper-model", help="Hugging Face repo or local path for mlx-whisper."),
     ] = "mlx-community/whisper-small-mlx",
+    glossary: Annotated[
+        Path | None,
+        typer.Option(
+            "--glossary",
+            "-g",
+            help="Optional JSON file mapping source terms to fixed target translations.",
+        ),
+    ] = None,
     keep_source: Annotated[
         bool,
         typer.Option("--keep-source", help="Also save untranslated source .md and .srt files."),
@@ -90,6 +98,14 @@ def run(
         console.print(f"[red]Error:[/red] Video file not found: {video}")
         raise typer.Exit(code=1)
 
+    glossary_map: dict[str, str] | None = None
+    if glossary is not None:
+        try:
+            glossary_map = load_glossary(glossary)
+        except (FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
     out.mkdir(parents=True, exist_ok=True)
 
     summary_lines = [
@@ -103,6 +119,8 @@ def run(
     if video:
         summary_lines.append(f"[bold]Video file:[/bold] {video}")
         summary_lines.append(f"[bold]Whisper model:[/bold] {whisper_model}")
+    if glossary_map:
+        summary_lines.append(f"[bold]Glossary terms:[/bold] {len(glossary_map)} ({glossary})")
 
     console.print(Panel("\n".join(summary_lines), title="wytranslate plan", border_style="cyan"))
 
@@ -124,6 +142,7 @@ def run(
             model=model,
             base_url=ollama_url,
             api_key=os.environ.get("WYTRANSLATE_API_KEY"),
+            glossary=glossary_map,
         )
     )
     if hasattr(translator, "check_health_detail"):

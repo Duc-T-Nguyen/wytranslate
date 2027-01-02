@@ -12,7 +12,7 @@ wheels/
 .ruff_cache/
 .mypy_cache/
 
-# Generated outputs, media, uploads, and local environment files
+# Generated outputs, media, uploads, secrets, and local environment files
 output/
 uploads/
 tmp/
@@ -21,4 +21,7 @@ tmp/
 *.wav
 *.mp3
 .env*
+*.key
+*.pem
+secrets.*
 .DS_Store
