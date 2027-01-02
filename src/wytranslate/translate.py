@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -185,14 +186,6 @@ class _BaseChatTranslator:
         return (
             f"<prior_context>\n{safe_context}\n</prior_context>\n\n<source_text>\n{content}\n</source_text>"
         )
-
-    @staticmethod
-    def _build_user_message(content: str, context: str | None = None) -> str:
-        """Isolate optional prior context inside the user message as delimited data."""
-        if not context or not context.strip():
-            return content
-        safe_context = context.strip().replace("</prior_context>", "&lt;/prior_context&gt;")
-        return f"<prior_context>\n{safe_context}\n</prior_context>\n\n<source_text>\n{content}\n</source_text>"
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
@@ -531,6 +524,43 @@ def create_translator(
             client=client,
         )
     raise ValueError(f"Unsupported translation engine: {config.engine!r}")
+
+
+def _accepts_context_kwarg(fn: object) -> bool:
+    """Return True if `fn` accepts a `context` keyword argument (or **kwargs)."""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "context" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def call_translate_markdown(
+    translator: Translator,
+    text: str,
+    target_lang: str,
+    *,
+    context: str | None = None,
+) -> str:
+    """Invoke `translator.translate_markdown`, passing `context` only when supported."""
+    if context is not None and _accepts_context_kwarg(translator.translate_markdown):
+        return translator.translate_markdown(text, target_lang, context=context)
+    return translator.translate_markdown(text, target_lang)
+
+
+def call_translate_subtitles(
+    translator: Translator,
+    cues: list[str],
+    target_lang: str,
+    *,
+    context: str | None = None,
+) -> list[str]:
+    """Invoke `translator.translate_subtitles`, passing `context` only when supported."""
+    if context is not None and _accepts_context_kwarg(translator.translate_subtitles):
+        return translator.translate_subtitles(cues, target_lang, context=context)
+    return translator.translate_subtitles(cues, target_lang)
 
 
 def _model_is_available(requested: str, available: list[str]) -> bool:

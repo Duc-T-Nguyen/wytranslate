@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import trafilatura
 
-from wytranslate.translate import Translator
+from wytranslate.translate import Translator, call_translate_markdown
 
 # Matches fenced code blocks delimited by ``` or ~~~ (with optional language info).
 _FENCED_CODE_RE = re.compile(
@@ -158,7 +158,7 @@ def translate_article(
     prev_context: str | None = translated_title or None
 
     for chunk in chunks:
-        translated = translator.translate_markdown(chunk, target_lang, context=prev_context).strip()
+        translated = call_translate_markdown(translator, chunk, target_lang, context=prev_context).strip()
         if translated:
             translated_chunks.append(translated)
             prev_context = _extract_trailing_context(translated) or prev_context

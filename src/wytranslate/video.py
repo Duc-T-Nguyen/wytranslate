@@ -10,7 +10,7 @@ from pathlib import Path
 
 import srt
 
-from wytranslate.translate import Translator
+from wytranslate.translate import Translator, call_translate_subtitles
 
 
 def check_ffmpeg() -> bool:
@@ -113,7 +113,9 @@ def translate_subtitles(
     for offset in range(0, len(subtitles), batch_size):
         batch = subtitles[offset : offset + batch_size]
         source_texts = [cue.content for cue in batch]
-        translated_texts = translator.translate_subtitles(source_texts, target_lang, context=prev_context)
+        translated_texts = call_translate_subtitles(
+            translator, source_texts, target_lang, context=prev_context
+        )
 
         if len(translated_texts) != len(batch):
             raise RuntimeError(

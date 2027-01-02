@@ -303,6 +303,32 @@ def test_cross_chunk_context_carried_in_article_and_video() -> None:
     assert vid_translator.subtitle_contexts[1] == "[vi] One [vi] Two"
 
 
+def test_legacy_two_arg_custom_translator_remains_compatible() -> None:
+    class LegacyTranslator:
+        def check_health(self) -> bool:
+            return True
+
+        def translate_markdown(self, text: str, target_lang: str) -> str:
+            return f"legacy-{target_lang}:{text}"
+
+        def translate_subtitles(self, cues: list[str], target_lang: str) -> list[str]:
+            return [f"legacy-{target_lang}:{c}" for c in cues]
+
+    legacy = LegacyTranslator()
+    art = Article(url="https://example.com/a", title="T", markdown="Part one.\n\nPart two.")
+    translated_art = translate_article(art, legacy, target_lang="vi", max_chars=12)
+    assert translated_art.title == "legacy-vi:T"
+    assert "legacy-vi:Part one." in translated_art.markdown
+    assert "legacy-vi:Part two." in translated_art.markdown
+
+    cues = [
+        srt.Subtitle(index=1, start=timedelta(seconds=0), end=timedelta(seconds=1), content="Hi"),
+        srt.Subtitle(index=2, start=timedelta(seconds=1), end=timedelta(seconds=2), content="Bye"),
+    ]
+    translated_cues = translate_subtitles(cues, legacy, target_lang="vi", batch_size=1)
+    assert [c.content for c in translated_cues] == ["legacy-vi:Hi", "legacy-vi:Bye"]
+
+
 def test_cli_glossary_flag_and_missing_file_error(tmp_path: Path) -> None:
     missing_res = runner.invoke(
         cli_mod.app,
