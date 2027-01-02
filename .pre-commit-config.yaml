@@ -16,11 +16,11 @@ repos:
   - repo: local
     hooks:
       - id: block-forbidden-files
-        name: Block output/, media, and .env files from being committed
+        name: Block output/, media, secrets, and .env files from being committed
         entry: >-
           bash -c 'for f in "$@"; do
             case "$f" in
-              output/*|uploads/*|*.mp4|*.srt|*.wav|*.mp3|.env*)
+              output/*|*/output/*|uploads/*|*/uploads/*|tmp/*|*/tmp/*|*.mp4|*.srt|*.wav|*.mp3|.env*|*/.env*|*.key|*.pem|secrets.*|*/secrets.*)
                 echo "Blocked forbidden file from commit: $f"; exit 1;;
             esac;
           done' --

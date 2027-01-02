@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import trafilatura
 
-from wytranslate.translate import Translator
+from wytranslate.translate import Translator, call_translate_markdown
 
 # Matches fenced code blocks delimited by ``` or ~~~ (with optional language info).
 _FENCED_CODE_RE = re.compile(
@@ -154,8 +154,16 @@ def translate_article(
 
     protected_md, placeholders = extract_code_blocks(article.markdown)
     chunks = chunk_markdown(protected_md, max_chars=max_chars, min_chars=min_chars)
-    translated_chunks = [translator.translate_markdown(chunk, target_lang).strip() for chunk in chunks]
-    rejoined = "\n\n".join(chunk for chunk in translated_chunks if chunk)
+    translated_chunks: list[str] = []
+    prev_context: str | None = translated_title or None
+
+    for chunk in chunks:
+        translated = call_translate_markdown(translator, chunk, target_lang, context=prev_context).strip()
+        if translated:
+            translated_chunks.append(translated)
+            prev_context = _extract_trailing_context(translated) or prev_context
+
+    rejoined = "\n\n".join(translated_chunks)
     restored_md = restore_code_blocks(rejoined, placeholders)
 
     return Article(
@@ -165,6 +173,17 @@ def translate_article(
         author=article.author,
         date=article.date,
     )
+
+
+def _extract_trailing_context(text: str, max_sentences: int = 2, max_chars: int = 300) -> str:
+    """Extract the last 1-2 translated sentences (ignoring code placeholders) for cross-chunk continuity."""
+    cleaned = re.sub(r"__CODE_BLOCK_\d+__", "", text)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", cleaned) if s.strip()]
+    tail = " ".join(sentences[-max_sentences:]) if sentences else cleaned
+    return tail[-max_chars:].strip()
 
 
 def format_article_markdown(article: Article) -> str:

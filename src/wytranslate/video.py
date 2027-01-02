@@ -10,7 +10,7 @@ from pathlib import Path
 
 import srt
 
-from wytranslate.translate import Translator
+from wytranslate.translate import Translator, call_translate_subtitles
 
 
 def check_ffmpeg() -> bool:
@@ -109,10 +109,13 @@ def translate_subtitles(
         raise ValueError("batch_size must be positive")
 
     translated_all: list[srt.Subtitle] = []
+    prev_context: str | None = None
     for offset in range(0, len(subtitles), batch_size):
         batch = subtitles[offset : offset + batch_size]
         source_texts = [cue.content for cue in batch]
-        translated_texts = translator.translate_subtitles(source_texts, target_lang)
+        translated_texts = call_translate_subtitles(
+            translator, source_texts, target_lang, context=prev_context
+        )
 
         if len(translated_texts) != len(batch):
             raise RuntimeError(
@@ -128,5 +131,9 @@ def translate_subtitles(
                     content=wrap_subtitle_text(translated_text, max_line_chars=max_line_chars),
                 )
             )
+
+        recent = [t.strip() for t in translated_texts[-2:] if t.strip()]
+        if recent:
+            prev_context = " ".join(recent)[-300:]
 
     return translated_all
