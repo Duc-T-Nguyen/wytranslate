@@ -275,6 +275,22 @@ def test_cli_glossary_flag_and_missing_file_error(tmp_path: Path) -> None:
     assert missing_res.exit_code == 1
     assert "Glossary file not found" in missing_res.stdout
 
+    dir_res = runner.invoke(
+        cli_mod.app,
+        [
+            "--url",
+            "https://example.com/p",
+            "--glossary",
+            str(tmp_path),
+            "--dry-run",
+        ],
+    )
+    assert dir_res.exit_code == 1
+    assert "Glossary path is a directory" in dir_res.stdout
+
+    with pytest.raises(ValueError, match="Glossary path is a directory"):
+        load_glossary(tmp_path)
+
     glossary_file = tmp_path / "glossary.json"
     glossary_file.write_text('{"foo": "bar"}', encoding="utf-8")
     ok_res = runner.invoke(

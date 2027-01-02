@@ -80,8 +80,12 @@ def load_glossary(path: Path) -> dict[str, str]:
     """Load a flat JSON terminology glossary mapping source terms to target translations."""
     if not path.exists():
         raise FileNotFoundError(f"Glossary file not found: {path}")
+    if path.is_dir():
+        raise ValueError(f"Glossary path is a directory, expected a JSON file: {path}")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError(f"Could not read glossary file {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in glossary file {path}: {exc}") from exc
 

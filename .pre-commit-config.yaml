@@ -20,7 +20,7 @@ repos:
         entry: >-
           bash -c 'for f in "$@"; do
             case "$f" in
-              output/*|uploads/*|tmp/*|*.mp4|*.srt|*.wav|*.mp3|.env*|*.key|*.pem|secrets.*)
+              output/*|*/output/*|uploads/*|*/uploads/*|tmp/*|*/tmp/*|*.mp4|*.srt|*.wav|*.mp3|.env*|*/.env*|*.key|*.pem|secrets.*|*/secrets.*)
                 echo "Blocked forbidden file from commit: $f"; exit 1;;
             esac;
           done' --
